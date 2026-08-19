@@ -1,5 +1,5 @@
 /**
- * 项目级持久记忆插件 (Project-level persistent memory) — v2.
+ * 项目级持久记忆插件 (Project-level persistent memory) — v3（零外部依赖）.
  *
  * 让模型跨会话读写“当前项目”目录下的 `memory/` 记忆文件，记忆持久化、可审计，
  * 而不是落在模型内部上下文里。不新开项目：记忆落在“会话工作区”的 `memory/` 下。
@@ -15,38 +15,192 @@
  * 边界：本插件只读写 memory/ 下单段 `.md` 文件，不跟随、不读取跨目录引用
  * （如 `../docs/*.md`）；索引 upsert / 删除只增删/替换自己那一行，其余行逐字保留。
  *
- * v2 变化：
- *   - 根目录改为“会话工作区优先”：通过 `sandboxPolicy.resolve({ session })` 取
- *     会话 cwd（= 模型工具实际工作的项目目录），回退到 `config.memoryRoot` →
- *     `process.cwd()`，避免同一进程多会话时写错项目。
- *   - 新增 `memory_forget`（遗忘/清理），配合索引去重解决“只增不减”。
- *   - `memory_finalize` 支持 `maxReferenceEntries` 上限，超出裁剪最旧条目。
- *   - 检索升级：分词 + 多字段 + 正文检索 + 新鲜度加权，并返回全量 `catalog`。
- *   - `toolPrefix` 可给四个工具与系统提示节加命名空间，规避同名冲突。
+ * v3 变化：改为**零外部依赖**。不再 `import { defineTool } from '@deepseek-ai/dsh-tools'`：
+ * 该包在 user preset 目录下无法解析（preset 目录没有 node_modules，部署又是 pnpm/捆绑
+ * 布局）。本文件内联一个最小的 `defineTool`（schema DSL → 标准 JSON Schema + 轻量参数
+ * 校验），`Context`/`ToolExecution` 等类型也本地化。运行时只依赖 node:fs / node:path，
+ * 因此可在任何 deployment / preset 里直接加载，也便于对外发布。
  *
- * 加载方式（cordis.yml）：
+ * 加载方式（user preset 的 agent.cordis.yml）：
  *   - id: project-memory
  *     name: './memory-plugin.ts'
  *     # config:
- *     #   memoryRoot: D:/my-project/memory   # 显式覆盖（可绝对/相对，相对按会话工作区解析）
- *     #   toolPrefix: ''                     # 例如 'proj_' → proj_memory_load_context
- *     #   maxReferenceEntries: 200           # reference.md 最多保留条数
+ *     #   memoryRoot: ./memory           # 显式覆盖（可绝对/相对，相对按会话工作区解析）
+ *     #   toolPrefix: ''                 # 例如 'proj_' → proj_memory_load_context
+ *     #   maxReferenceEntries: 200       # reference.md 最多保留条数
  */
 
 import { promises as fs } from 'node:fs'
 import { isAbsolute, join, resolve } from 'node:path'
-import type { Context } from '@deepseek-ai/cordis'
-import { defineTool, type ToolExecution } from '@deepseek-ai/dsh-tools'
-// Declaration merge only: makes `ctx.systemPrompt` visible for the section registration.
-import type {} from '@deepseek-ai/dsh-system-prompt'
 
-export const name = 'project-memory'
-export const inject = ['tools', 'systemPrompt']
+// ── 本地化类型（替代 @deepseek-ai/cordis 与 @deepseek-ai/dsh-tools，仅类型、运行时被擦除） ──
+
+type JsonValue = unknown
+
+interface ContentBlock {
+  type: string
+  text?: string
+  [key: string]: unknown
+}
+
+/** dsh-tools `ToolExecution` 的最小结构视图（本插件只读 exec.agent.session）。 */
+interface ToolExecution {
+  agent?: { session?: unknown }
+  callId?: string
+  signal?: unknown
+  token?: unknown
+  [key: string]: unknown
+}
+
+interface ToolDefinition {
+  name: string
+  description: string
+  parameters: Record<string, unknown>
+  output: {
+    schema: Record<string, unknown>
+    render: (args: unknown, value: unknown) => ContentBlock[]
+  }
+  timeoutMs?: number
+  execute: (args: unknown, exec: ToolExecution) => Promise<unknown>
+}
+
+/** cordis `Context` 的最小结构视图（本插件用到 get / tools / systemPrompt）。 */
+interface MemoryContext {
+  get(name: string): unknown
+  tools: { register(definition: ToolDefinition): () => void }
+  systemPrompt: { section(definition: { name: string; order: number; text: string }): unknown }
+}
 
 /** `sandboxPolicy` 服务的最小结构视图（可选依赖，缺省时回退 process.cwd）。 */
 interface SandboxPolicyLike {
   resolve(request?: { session?: unknown; mode?: unknown }): { workspaceRoot: string; mode?: unknown }
 }
+
+// ── 内联的最小 defineTool：schema DSL → 标准 JSON Schema + 轻量参数校验 ──
+
+/**
+ * 本插件用到的 schema DSL：标准 `type` / `properties` / `items` / `additionalProperties` /
+ * `description` / `enum`，外加一个非标准的“属性级 `required: true`”。转换时把它归集成
+ * 上级对象的 `required: string[]`，即得标准 JSON Schema。
+ */
+interface SchemaSpec {
+  type?: string
+  properties?: Record<string, SchemaSpec>
+  items?: SchemaSpec
+  required?: boolean | string[]
+  additionalProperties?: boolean
+  description?: string
+  enum?: unknown[]
+  [key: string]: unknown
+}
+
+/** 递归把一段（对象/数组/叶子）schema DSL 转成标准 JSON Schema。 */
+function schemaSpecToJsonSchema(spec: SchemaSpec): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  for (const key of Object.keys(spec)) {
+    if (key === 'properties' || key === 'items' || key === 'required') continue
+    out[key] = spec[key]
+  }
+  if (spec.properties !== undefined) {
+    const props: Record<string, unknown> = {}
+    const required: string[] = []
+    for (const name of Object.keys(spec.properties)) {
+      const sub = spec.properties[name]
+      props[name] = schemaSpecToJsonSchema(sub)
+      if (sub.required === true) required.push(name)
+    }
+    out.properties = props
+    if (required.length > 0) out.required = required
+  }
+  if (spec.items !== undefined) out.items = schemaSpecToJsonSchema(spec.items)
+  return out
+}
+
+/** parameters 是“属性名 → 属性 schema”的映射，包成开放 object 根（不加 additionalProperties:false）。 */
+function paramsSpecToJsonSchema(spec: Record<string, SchemaSpec>): Record<string, unknown> {
+  const properties: Record<string, unknown> = {}
+  const required: string[] = []
+  for (const name of Object.keys(spec)) {
+    const sub = spec[name]
+    properties[name] = schemaSpecToJsonSchema(sub)
+    if (sub.required === true) required.push(name)
+  }
+  const out: Record<string, unknown> = { type: 'object', properties }
+  if (required.length > 0) out.required = required
+  return out
+}
+
+/** 轻量校验：只查 object 根的必填项是否缺失、以及已给参数的基础类型是否匹配。 */
+function validateArgs(parameters: Record<string, unknown>, args: unknown): string[] {
+  const errors: string[] = []
+  if (parameters.type !== 'object') return errors
+  if (typeof args !== 'object' || args === null || Array.isArray(args)) {
+    errors.push('expected an object of arguments')
+    return errors
+  }
+  const obj = args as Record<string, unknown>
+  const required = (parameters.required as string[] | undefined) ?? []
+  for (const key of required) {
+    if (obj[key] === undefined) errors.push(`missing required argument "${key}"`)
+  }
+  const props = (parameters.properties as Record<string, SchemaSpec> | undefined) ?? {}
+  for (const key of Object.keys(props)) {
+    const value = obj[key]
+    if (value === undefined) continue
+    const t = props[key].type
+    if (t === 'string' && typeof value !== 'string') errors.push(`"${key}" must be a string`)
+    else if (t === 'number' && typeof value !== 'number') errors.push(`"${key}" must be a number`)
+    else if (t === 'boolean' && typeof value !== 'boolean') errors.push(`"${key}" must be a boolean`)
+    else if (t === 'array' && !Array.isArray(value)) errors.push(`"${key}" must be an array`)
+    else if (t === 'object' && (typeof value !== 'object' || value === null || Array.isArray(value))) {
+      errors.push(`"${key}" must be an object`)
+    }
+  }
+  return errors
+}
+
+interface DefineToolOptions {
+  name: string
+  description: string
+  parameters: Record<string, SchemaSpec>
+  output: {
+    schema: SchemaSpec
+    render: (args: unknown, value: unknown) => ContentBlock[]
+  }
+  timeoutMs?: number
+  execute: (args: any, exec: ToolExecution) => Promise<unknown>
+}
+
+/** 与 `@deepseek-ai/dsh-tools` 的 defineTool 等价的最小实现：编译 schema + 校验后调用 execute。 */
+function defineTool(options: DefineToolOptions): ToolDefinition {
+  const parameters = paramsSpecToJsonSchema(options.parameters)
+  const outputSchema = schemaSpecToJsonSchema(options.output.schema)
+  const userExecute = options.execute
+  const userRender = options.output.render
+  if (options.timeoutMs !== undefined && (!Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0)) {
+    throw new Error(`defineTool(${options.name}): timeoutMs must be a positive finite number`)
+  }
+  return {
+    name: options.name,
+    description: options.description,
+    parameters,
+    output: {
+      schema: outputSchema,
+      render: (args: unknown, value: unknown) => userRender(args, value),
+    },
+    ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    async execute(args: unknown, exec: ToolExecution): Promise<unknown> {
+      const violations = validateArgs(parameters, args)
+      if (violations.length > 0) {
+        throw new Error(`Invalid arguments for ${options.name}: ${violations.join('; ')}`)
+      }
+      return userExecute(args, exec)
+    },
+  }
+}
+
+export const name = 'project-memory'
+export const inject = ['tools', 'systemPrompt']
 
 /** 可通过 cordis.yml `config:` 覆盖的可选配置。 */
 export interface MemoryConfig {
@@ -402,7 +556,7 @@ function memoryRules(load: string, upsert: string, finalize: string, forget: str
  * （名称都可经 config.toolPrefix 加前缀）。与 harness 现有插件对齐：
  * `export const name` + `export const inject` + `export function apply(ctx, config)`。
  */
-export function apply(ctx: Context, config: MemoryConfig = {}): void {
+export function apply(ctx: MemoryContext, config: MemoryConfig = {}): void {
   const policy = ctx.get('sandboxPolicy') as SandboxPolicyLike | undefined
   const prefix = (config.toolPrefix ?? '').trim()
   const loadName = `${prefix}memory_load_context`
@@ -456,7 +610,7 @@ export function apply(ctx: Context, config: MemoryConfig = {}): void {
         },
         message: { type: 'string' },
       },
-    },
+    } as SchemaSpec,
     render: (_args: unknown, value: unknown) => [{ type: 'text' as const, text: JSON.stringify(value) }],
   }
 
@@ -569,7 +723,7 @@ export function apply(ctx: Context, config: MemoryConfig = {}): void {
         indexUpdated: { type: 'boolean' },
         reason: { type: 'string' },
       },
-    },
+    } as SchemaSpec,
     render: (_args: unknown, value: unknown) => [{ type: 'text' as const, text: JSON.stringify(value) }],
   }
 
@@ -658,7 +812,7 @@ export function apply(ctx: Context, config: MemoryConfig = {}): void {
         entry: { type: 'string' },
         reason: { type: 'string' },
       },
-    },
+    } as SchemaSpec,
     render: (_args: unknown, value: unknown) => [{ type: 'text' as const, text: JSON.stringify(value) }],
   }
 
@@ -738,7 +892,7 @@ export function apply(ctx: Context, config: MemoryConfig = {}): void {
         removed: { type: 'array', required: true, items: { type: 'string' } },
         reason: { type: 'string' },
       },
-    },
+    } as SchemaSpec,
     render: (_args: unknown, value: unknown) => [{ type: 'text' as const, text: JSON.stringify(value) }],
   }
 

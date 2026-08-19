@@ -26,20 +26,48 @@ deepseek-harness 的「项目级持久记忆」插件：让模型跨会话读写
 
 ## 安装
 
-1. 把 `memory-plugin.ts` 放到你的 DSH 项目里（或 `git clone` 本仓库进项目）。
-2. 在某个 `cordis.yml`（或用户 patch 层）挂载：
+### 方式 A：一键安装（Bundle，推荐）
+
+本仓库是一个 dsh Bundle（`package.json` 声明了 `dsh.bundle.patch`）。其他用户用 `dsh plugin` 直接装到自己的 profile：
+
+```sh
+# Git 源（锁定 commit 更稳）
+dsh plugin --profile web add github:<owner>/dsh-project-memory#<sha>
+
+# 或 npm（若已 pnpm publish）
+dsh plugin --profile web add dsh-project-memory
+
+# 或 tarball（pnpm pack 产物）
+dsh plugin --profile web add ./dsh-project-memory-0.1.0.tgz
+```
+
+装完**重启 dsh 进程**生效（node 半侧无热加载）。插件零外部依赖、无构建步骤，git 源装上即可用；若 pnpm 对 git 依赖提示 `allowBuilds`，按提示在 profile 的 `pnpm-workspace.yaml` 加一行后重跑。
+
+校验 / 移除：
+
+```sh
+dsh --profile web --dump-config | grep -A2 project-memory
+dsh plugin --profile web remove dsh-project-memory
+```
+
+### 方式 B：手动本地插件（不打包也行）
+
+插件是零依赖的单文件 `.ts`，不走包管理也可以：
+
+1. 下载 `memory-plugin.ts` 到本机。
+2. 在你 profile 的 `cordis.patch.yml` 加一行（`name` 用绝对路径）：
 
 ```yml
 - insert:
     - id: project-memory
-      name: './memory-plugin.ts'
+      name: '/absolute/path/to/memory-plugin.ts'
       # config:
       #   toolPrefix: ''            # 需要命名空间时，如 'proj_' → proj_memory_upsert
       #   memoryRoot: ./memory      # 默认 = 会话工作区 /memory
       #   maxReferenceEntries: 200  # reference.md 最多保留条数
 ```
 
-`name: './memory-plugin.ts'` 相对于**组合文件**所在目录解析。生产由 Node 原生 type-stripping 加载，开发用 tsx。
+3. 重启 dsh。
 
 ## 配置
 
@@ -67,7 +95,7 @@ deepseek-harness 的「项目级持久记忆」插件：让模型跨会话读写
 ## 兼容性
 
 - 测试于 deepseek-harness（Node ≥ 22，原生 type-stripping；开发环境 tsx）。
-- 依赖（任意 DSH 组合均内置）：`@deepseek-ai/cordis`、`@deepseek-ai/dsh-tools`、`@deepseek-ai/dsh-system-prompt`。
+- **零外部依赖**：运行期只 `import node:fs / node:path`；`defineTool`、`Context` 等均已内联/本地化，因此本地插件、Bundle、user preset 任一形态都能直接加载，不会踩 `@deepseek-ai/*` 解析不到的 `ERR_MODULE_NOT_FOUND`。
 
 ## License
 

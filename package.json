@@ -1,0 +1,25 @@
+{
+  "name": "dsh-project-memory",
+  "version": "0.1.0",
+  "description": "Project-level persistent memory plugin for deepseek-harness — auditable Markdown memory files with load / upsert / finalize / forget tools.",
+  "type": "module",
+  "main": "memory-plugin.ts",
+  "files": [
+    "memory-plugin.ts",
+    "cordis.patch.yml"
+  ],
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "deepseek",
+    "dsh",
+    "memory",
+    "ai-memory"
+  ],
+  "license": "MIT",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
