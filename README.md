@@ -94,7 +94,7 @@ dsh plugin --profile web remove dsh-project-memory
 
 ## 兼容性
 
-- 测试于 deepseek-harness（Node ≥ 22，原生 type-stripping；开发环境 tsx）。
+- 测试于 deepseek-harness（Node ≥ 22）。Bundle 入口为预编译 `memory-plugin.js`；本地 `.ts` 方式（方式 B）由 Node 原生 type-stripping 加载（开发环境 tsx）。
 - **零外部依赖**：运行期只 `import node:fs / node:path`；`defineTool`、`Context` 等均已内联/本地化，因此本地插件、Bundle、user preset 任一形态都能直接加载，不会踩 `@deepseek-ai/*` 解析不到的 `ERR_MODULE_NOT_FOUND`。
 
 ## License

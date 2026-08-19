@@ -1,7 +1,7 @@
 # dsh-project-memory 的 Bundle 配置层。
 # 按包名（而非相对路径）引用插件入口：安装后 Node 从 profile 的 node_modules
-# 解析到本包，再按其 package.json 的 main（memory-plugin.ts）加载。
-# 插件零外部依赖（v3），无需任何 prepare / 构建步骤。
+# 解析到本包，再按其 package.json 的 main（memory-plugin.js）加载。
+# 入口为预编译 .js（零外部依赖，v3），终端用户无需 prepare / 构建步骤。
 - insert:
     - id: project-memory
       name: 'dsh-project-memory'
