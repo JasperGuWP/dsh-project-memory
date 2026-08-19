@@ -1,0 +1,15 @@
+# 示例 overlay：把 dsh-project-memory 挂进一个 DSH 组合。
+#
+# 用法 A（一次性试跑）：
+#   dsh web --patch ./example.cordis.yml
+#
+# 用法 B（持久化）：把下面这条 insert 合并进你的用户 patch 层，
+#   通常位于 $DSH_HOME/cordis.patch.yml 或 $DSH_HOME/profiles/<name>/cordis.patch.yml。
+#   注意 `name` 路径相对于“组合文件”所在目录解析，请按实际文件位置调整。
+- insert:
+    - id: project-memory
+      name: './memory-plugin.ts'
+      # config:
+      #   toolPrefix: 'proj_'          # 需要命名空间时，如 proj_memory_upsert
+      #   memoryRoot: ./memory         # 默认 = 会话工作区 /memory
+      #   maxReferenceEntries: 200     # reference.md 最多保留条数
